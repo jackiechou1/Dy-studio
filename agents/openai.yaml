@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dy Studio"
+  short_description: "便携式英文视频去字幕、中文改稿、配音、质检与合成"
+  default_prompt: "用 $dy-studio 将这个英文视频制作成中文解说，先检查环境与素材，并在使用云端额度前确认。"

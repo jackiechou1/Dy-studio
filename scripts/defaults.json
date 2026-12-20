@@ -1,0 +1,29 @@
+{
+  "vsr": {
+    "mode": "lama",
+    "mask_expand": 15,
+    "area_ratios": []
+  },
+  "demucs": {
+    "enabled": true
+  },
+  "tts": {
+    "voice": null,
+    "duration_factor": 0.92,
+    "emotion_control": true
+  },
+  "subtitle": {
+    "font": "Microsoft YaHei",
+    "size": 68,
+    "position_y": 0.7,
+    "highlight": true
+  },
+  "render": {
+    "codec": "libx264",
+    "crf": 18,
+    "bgm_db": -8
+  },
+  "dyclean": {
+    "mode": "smart"
+  }
+}

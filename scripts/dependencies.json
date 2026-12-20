@@ -1,0 +1,26 @@
+{
+  "ffmpeg-binaries": {
+    "url": "https://files.pythonhosted.org/packages/00/ba/b3b0bc096cf3662a7a771976145d060e6fdc5d51360d18adfc918ebdd017/ffmpeg_binaries-1.1.0-py3-none-win_amd64.whl",
+    "sha": "8d5fbaf2d28fcc72e8d2c22628977cf8863641592c9ec15358290490f9195b9e",
+    "size": 91169531
+  },
+  "numpy": {
+    "url": "https://files.pythonhosted.org/packages/36/fa/8c9210162ca1b88529ab76b41ba02d433fd54fecaf6feb70ef9f124683f1/numpy-2.2.6-cp312-cp312-win_amd64.whl",
+    "sha": "c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2",
+    "size": 12614190
+  },
+  "opencv-python-headless": {
+    "url": "https://files.pythonhosted.org/packages/f2/35/0858e9e71b36948eafbc5e835874b63e515179dc3b742cbe3d76bc683439/opencv_python_headless-4.12.0.88-cp37-abi3-win_amd64.whl",
+    "sha": "86b413bdd6c6bf497832e346cd5371995de148e579b9774f8eba686dee3f5528",
+    "size": 38923559
+  },
+  "uv": {
+    "url": "https://files.pythonhosted.org/packages/a2/0c/4b705b613237519e8640baaa1fe4809ddef2482ad7b82ea807c71e5ddb5d/uv-0.9.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "sha": "21981bc859802c94d4b8f026b8734d39e8146baac703f1e3eab2e2d87d65ca8c",
+    "size": 21389310
+  },
+  "python": {
+    "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "sha": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+  }
+}
