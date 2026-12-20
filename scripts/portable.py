@@ -79,7 +79,7 @@ def cloud_prefix(install=False):
     probe='''import os,shutil,json,platform
 paths=[os.path.expanduser('~/.local/share/dy-studio/bin/colab'),os.path.expanduser('~/.local/bin/colab'),shutil.which('colab')]
 print(json.dumps([next((p for p in paths if p and os.access(p,os.X_OK)),None),platform.machine(),os.getuid()]))'''
-    exe,arch,uid=json.loads(sp.check_output([*prefix,'python3','-c',probe],timeout=45))
+    exe,arch,uid=json.loads(sp.check_output([*prefix,'python3','-c',probe],stdin=sp.DEVNULL,timeout=90))
     if not exe and install:
         if arch!='x86_64' or uid==0:raise RuntimeError('请使用 WSL x86_64 中的普通用户')
         archive=fetch('uv')

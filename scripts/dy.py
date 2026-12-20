@@ -16,6 +16,40 @@ def is_chunked_video(remote):
     return ext in VIDEO_EXTS and remote=='/content/dyinput'+ext
 def run(*cmd,**kw):
     sp.run(list(map(str,cmd)),check=True,**kw)
+def run_exec(*cmd,cwd=None,timeout=3600):
+    if cmd and str(cmd[0])=='mock':
+        return run(*cmd,cwd=cwd,stdin=sp.DEVNULL,timeout=timeout)
+    import threading
+    proc=sp.Popen(list(map(str,cmd)),cwd=cwd,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,encoding='utf-8',errors='replace',bufsize=1)
+    state={'crash_at':None}
+    def pump():
+        try:
+            for line in proc.stdout:
+                print(line,end='',flush=True)
+                if 'RuntimeError: Connection was lost.' in line and state['crash_at'] is None:
+                    state['crash_at']=time.monotonic()
+        finally:
+            try:proc.stdout.close()
+            except Exception:pass
+    th=threading.Thread(target=pump,daemon=True)
+    th.start()
+    start=time.monotonic()
+    try:
+        while proc.poll() is None:
+            now=time.monotonic()
+            if state['crash_at'] is not None and now-state['crash_at']>5.0:
+                proc.kill()
+                proc.wait(timeout=10)
+                raise sp.CalledProcessError(1,list(map(str,cmd)))
+            if now-start>timeout:
+                proc.kill()
+                proc.wait(timeout=10)
+                raise sp.TimeoutExpired(list(map(str,cmd)),timeout)
+            time.sleep(0.5)
+    finally:
+        th.join(timeout=2)
+    if proc.returncode!=0:
+        raise sp.CalledProcessError(proc.returncode,list(map(str,cmd)))
 def inside(d,f):
     p=(d/f).resolve()
     check(p.is_relative_to(d.resolve()) and p.is_file(),f'Missing or invalid: {f}')
@@ -237,7 +271,7 @@ def cloud(job,uploads,outputs,minutes):
                 upload_chunked(cli,job,Path(remote).name,staged)
             times['allocate_upload_s']=round(time.monotonic()-t,2)
             t=time.monotonic()
-            cli('exec','--timeout','0','-f','job.ipynb',timeout=minutes*60)
+            run_exec(*prefix,'exec','-s',sid,'--timeout','0','-f','job.ipynb',cwd=job,timeout=minutes*60)
             times['exec_s']=round(time.monotonic()-t,2)
             t=time.monotonic()
             missing=fetch_bundle(cli,job,outputs)

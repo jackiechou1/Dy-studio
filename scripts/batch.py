@@ -226,7 +226,7 @@ def build_clean_item_cells(dy, remote_name, file_size, source_sha, area, mode, a
     remote_path = "/content/" + remote_name
     guard, direct, job = fast_build.modules()
     c_reasm = dy.reassembly_cell(remote_name, file_size, source_sha)
-    # Self-contained per-item cell: does not assume Jupyter kernel globals survive across separate exec calls.
+    # Self-contained per-item cell: runs bootstrap once (cached via /content/dy_boot.json) and works even if kernel resets.
     c_run = dy.cell(
         f"""import json, types
 from pathlib import Path
@@ -239,7 +239,12 @@ if '_dyjob' not in globals():
     _dyjob=types.ModuleType('dy_job')
     exec(compile({job!r},'fast_job.py','exec'),vars(_dyjob))
 _boot_path=Path('/content/dy_boot.json')
-_boot=json.loads(_boot_path.read_text(encoding='utf8')) if _boot_path.is_file() else None
+if _boot_path.is_file():
+    _boot=json.loads(_boot_path.read_text(encoding='utf8'))
+else:
+    _boot=_dyjob.bootstrap({asr_model!r},False)
+    _boot_path.write_text(json.dumps(_boot),encoding='utf8')
+    print('DyStudio batch bootstrap OK:', _boot, flush=True)
 _dyjob.process_one(_dc,_direct,{remote_path!r},{area!r},{mode!r},{asr_model!r},False,_boot)
 """
     )
@@ -448,6 +453,8 @@ for idx_job, job in enumerate(jobs, 1):
         print(f'DyStudio batch-dub [{idx_job}/{len(jobs)}] {pid} FAILED: {exc}', flush=True)
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         save_results()
 """
 
@@ -458,7 +465,7 @@ def build_dub_setup_cell(dy):
     setup = setup.replace("USE_DRIVE_CACHE = True", "USE_DRIVE_CACHE = False")
     if "USE_DRIVE_CACHE = False" not in setup:
         raise ValueError("Index template changed")
-    return dy.cell(setup)
+    return dy.cell(fast_build.with_progress(setup, 1))
 
 
 def build_dub_exec_cell(dy):
@@ -667,9 +674,7 @@ def cmd_clean(args, auto):
             t0 = time.monotonic()
             cli("new", "--gpu", "T4", timeout=240)
             times["allocated"] = True
-            write_notebook(sdir / "boot.ipynb", [build_clean_bootstrap_cell(dy, asr_model, cache=False)])
-            cli("exec", "--timeout", "0", "-f", "boot.ipynb", timeout=900)
-            times["bootstrap_s"] = round(time.monotonic() - t0, 2)
+            times["allocate_s"] = round(time.monotonic() - t0, 2)
 
             for it in ch["items"]:
                 d, p, sfile, st = project_state(it["id"])
@@ -698,7 +703,16 @@ def cmd_clean(args, auto):
                     write_notebook(job / "job.ipynb", cells)
                     ti = time.monotonic()
                     per_item_min = max(20, int(estimate_clean_minutes(it["duration"]) * 2))
-                    icli("exec", "--timeout", "0", "-f", "job.ipynb", timeout=per_item_min * 60)
+                    for exec_try in range(2):
+                        try:
+                            dy.run_exec(*prefix, "exec", "-s", sid, "--timeout", "0", "-f", "job.ipynb", cwd=job, timeout=per_item_min * 60)
+                            break
+                        except sp.CalledProcessError:
+                            if exec_try == 0 and (time.monotonic() - ti) < 45:
+                                print(f"[{it['id']}] 首次 exec 握手断开，5 秒后重试一次...", flush=True)
+                                time.sleep(5)
+                                continue
+                            raise
                     it_times["exec_s"] = round(time.monotonic() - ti, 2)
 
                     ti = time.monotonic()
@@ -751,7 +765,7 @@ def cmd_clean(args, auto):
                     # Clean per-video scratch files in Colab while keeping pip packages & big-lama.pt warm.
                     try:
                         write_notebook(sdir / "cleanup.ipynb", [build_clean_cleanup_cell(dy)])
-                        cli("exec", "--timeout", "0", "-f", "cleanup.ipynb", timeout=120)
+                        dy.run_exec(*prefix, "exec", "-s", sid, "--timeout", "0", "-f", "cleanup.ipynb", cwd=sdir, timeout=120)
                     except Exception:
                         print(f"会话 {sid} 异常不可用，提前释放并停止当前分片（已完成条目已落盘，可重跑续作）", flush=True)
                         break
@@ -888,7 +902,16 @@ def cmd_dub(args, auto):
             write_notebook(sdir / "job.ipynb", [build_dub_setup_cell(dy), build_dub_exec_cell(dy)])
             t0 = time.monotonic()
             exec_min = max(budget, int(ch["est_minutes"] * 1.8) + 10)
-            cli("exec", "--timeout", "0", "-f", "job.ipynb", timeout=exec_min * 60)
+            for exec_try in range(2):
+                try:
+                    dy.run_exec(*prefix, "exec", "-s", sid, "--timeout", "0", "-f", "job.ipynb", cwd=sdir, timeout=exec_min * 60)
+                    break
+                except sp.CalledProcessError:
+                    if exec_try == 0 and (time.monotonic() - t0) < 45:
+                        print(f"[{sid}] 首次 exec 握手断开，5 秒后重试一次...", flush=True)
+                        time.sleep(5)
+                        continue
+                    raise
             times["exec_s"] = round(time.monotonic() - t0, 2)
 
             t0 = time.monotonic()
