@@ -102,18 +102,54 @@ def extract(y,p):
         ring=(cv.dilate(part,np.ones((pad*2+1,)*2,np.uint8))>part)
         if ring.any() and (y[sl][ring]<100).mean()>.51:parts.append((x,x+cw,i,ch))
     groups=[]
-    for x,end,i,ch in sorted(parts):
-        if not groups or x-groups[-1][1]>unit*.91:groups.append([x,end,[i],ch])
+    for item in sorted(parts):
+        x,end,i,ch=item
+        if not groups or x-groups[-1][1]>unit*.91:groups.append([x,end,[item],ch])
         else:
-            g=groups[-1];g[1]=max(g[1],end);g[2].append(i);g[3]=max(g[3],ch)
+            g=groups[-1];g[1]=max(g[1],end);g[2].append(item);g[3]=max(g[3],ch)
     m=np.zeros_like(y)
     if not groups:return m
-    L,R,ids,mh=min(groups,key=lambda g:abs(g[0]+g[1]-w))
-    if abs(L+R-w)>min(w*.11,unit*1.65) or mh<unit*.40 or R-L<unit*.28:return m
+    limit=min(w*.11,unit*1.65)
+    # Trim asymmetric edge outliers (e.g. bright scene props adjacent to centered subtitles).
+    def center_fit(items):
+        cur=list(items)
+        trimmed=False
+        tight=min(limit,w*.045)
+        while cur:
+            L=min(it[0] for it in cur);R=max(it[1] for it in cur);mh=max(it[3] for it in cur)
+            off=abs(L+R-w)
+            if off<=(tight if trimmed else limit):
+                return L,R,[it[2] for it in cur],mh
+            if len(cur)<=1:
+                return L,R,[it[2] for it in cur],mh
+            drop_idx=max(range(len(cur)),key=lambda k:cur[k][1]) if (L+R)>w else min(range(len(cur)),key=lambda k:cur[k][0])
+            cand=cur[:drop_idx]+cur[drop_idx+1:]
+            cL=min(it[0] for it in cand);cR=max(it[1] for it in cand)
+            if abs(cL+cR-w)>=off:
+                return L,R,[it[2] for it in cur],mh
+            cur=cand;trimmed=True
+        return 0,0,[],0
+    L,R,ids,mh=min((center_fit(g[2]) for g in groups),key=lambda g:abs(g[0]+g[1]-w))
+    if not ids or abs(L+R-w)>limit or mh<unit*.40 or R-L<unit*.28:return m
     lut=np.zeros(len(boxes),np.uint8);lut[ids]=255
-    radius=max(2,round(unit*.215))
-    m=cv.dilate(lut[labels],cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,)*2))
-    drop=max(1,round(unit*.09));m[drop:]=np.maximum(m[drop:],m[:-drop])
+    core=lut[labels]
+    eff_unit=max(unit,mh)
+    radius=max(2,round(eff_unit*.235))
+    m=cv.dilate(core,cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,)*2))
+    # Absorb connected dark outline/drop-shadow pixels within a bounded collar to prevent LaMa stroke bleed.
+    max_r=max(radius+4,round(eff_unit*.36))
+    collar=cv.dilate(core,cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*max_r+1,)*2))
+    dark=((y<58)&(collar>0)).astype('uint8')
+    if cv.countNonZero(dark):
+        ncc,dlab=cv.connectedComponents(cv.bitwise_or((m>0).astype('uint8'),dark))
+        seed_ids=np.unique(dlab[core>0])
+        seed_ids=seed_ids[seed_ids>0]
+        if len(seed_ids):
+            dlut=np.zeros(ncc,np.uint8);dlut[seed_ids]=255
+            halo=max(2,round(w/360))
+            absorbed=cv.dilate(dlut[dlab],cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*halo+1,)*2))
+            m=cv.bitwise_or(m,cv.bitwise_and(absorbed,collar))
+    drop=max(1,round(eff_unit*.11));m[drop:]=np.maximum(m[drop:],m[:-drop])
     return m
 
 def glyph(y,p):
@@ -289,7 +325,8 @@ def route(cur,window,p,mode):
             donors.sort(key=lambda d:cv.countNonZero(cv.bitwise_and(d['m'],m)))
             donors=[d for d in donors[:2] if cv.countNonZero(cv.bitwise_and(d['m'],m))<.94*n or abs(i-d['i'])<=3]
         fix,record=transfer(cur,m,donors,base,max(9,w//35))
-        if record and peak(y,fix[0],m)<80:
+        weak=bool(record and record['coverage']<.68 and record['cost']>13)
+        if record and peak(y,fix[0],m)<80 and not (direct and ini<80 and weak):
             base=fix;meta.update(route='registered',alignment=record)
     if detail>12 and cv.mean(cv.Canny(base[0],60,140),mask=m)[0]<.23*detail:
         meta['flags'].append('detail_loss')
