@@ -24,6 +24,7 @@ Windows x64 便携式 Agent Skill，用于将英文短视频制作成中文解�
 | 本地返修 | `.\dy.cmd refine <ID> --clean-mode quality [--activate]` | 生成候选底片；未加 `--activate` 不会覆盖交付目录，确认后可执行 `.\dy.cmd activate <ID>` |
 | 渲染交付 | `.\dy.cmd render <ID> --y 0.70 [--accept-review]` | 本地混音、烧录短句 ASS 字幕、解码校验并交付至 `Desktop/tests/DyStudio_<片名>` |
 | 查询与释放 | `.\dy.cmd list` / `.\dy.cmd status <ID>` / `.\dy.cmd stop dy<任务号>` | 查看项目与检查点；仅停止指定任务号 |
+| 批量处理 | `.\dy.cmd batch-new` / `batch-clean` / `batch-dub` / `batch-render` / `batch-status` / `batch-list` | 两阶段单会话复用 T4（>3 分钟长片自动切分 2 条/会话，共享音色去重上传，Phase 1 后停下复核改稿） |
 
 详细参数、回退模式与环境恢复说明见 [references/quality.md](./references/quality.md) 与 [references/setup.md](./references/setup.md)，技能指令入口见 [SKILL.md](./SKILL.md)。
 
@@ -46,6 +47,7 @@ dy-studio/
     ├── portable.py                # 本地依赖准备、WSL/Colab CLI 调度与命令路由
     ├── studio.py                  # 项目目录与 SQLite 索引管理
     ├── dy.py                      # 状态机、检查点、分片传输、释放复核、渲染与交付
+    ├── batch.py                   # 批量两阶段流水线（时长智能切分、单会话复用、共享音色去重）
     ├── defaults.json              # 默认参数（字幕字体/字号/位置/高亮、混音 dB、CRF）
     ├── dependencies.json          # 固定版本依赖与 SHA-256 清单
     ├── selftest.py                # 离线集成与回归测试

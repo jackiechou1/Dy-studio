@@ -68,6 +68,54 @@ with open('/content/transcript.json','w') as f:json.dump(rows,f)
         Path('/content/asr_error.txt').write_text(str(e)[:500])
     return round(time.monotonic()-t,2)
 
+def bootstrap(asr,cache):
+    import torch
+    if not torch.cuda.is_available():raise RuntimeError('CUDA GPU required')
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        sp.run(['apt-get','install','-y','ffmpeg'],check=True,timeout=150)
+    t=time.monotonic()
+    print('DyClean 2.0 | batch bootstrap |',torch.cuda.get_device_name(),flush=True)
+    with futures.ThreadPoolExecutor(max_workers=2) as pool:
+        deps=pool.submit(install,asr)
+        wf=pool.submit(weights,cache)
+        deps.result()
+        cache_result=wf.result()
+    return dict(prep_s=round(time.monotonic()-t,2),weights=cache_result)
+
+def process_one(dc,direct,src,area,mode,asr,cache,boot=None):
+    import torch
+    if not torch.cuda.is_available():raise RuntimeError('CUDA GPU required')
+    t=time.monotonic()
+    p=dc.profile(src,area)
+    print('Profile',p,flush=True)
+    cache_result=weights(cache) if p['supported'] else 'skipped'
+    if boot and boot.get('weights') and cache_result=='runtime':cache_result=boot['weights']
+    prep=time.monotonic()
+    print('Demucs',flush=True)
+    separate(src,mode=='quality')
+    torch.cuda.empty_cache()
+    audio=time.monotonic()
+    parallel=bool(asr and torch.cuda.mem_get_info()[0]>9*1024**3)
+    with futures.ThreadPoolExecutor(max_workers=1) as pool:
+        transcript=pool.submit(transcribe,asr) if parallel else None
+        video=Path('/content/dy-visual.mp4');quality=Path('/content/quality.json')
+        model=direct.TorchLama(WEIGHT) if p['supported'] else None
+        start=time.monotonic()
+        q=direct.process(src,video,quality,p,mode,model)
+        del model
+        torch.cuda.empty_cache()
+        final=Path('/content/dyresult.mp4')
+        sp.run(['ffmpeg','-nostdin','-v','error','-i',video,'-i','/content/background.wav',
+                '-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','aac','-b:a','192k',
+                '-t',str(p['frames']/float(direct.Fraction(p['fps']))),'-movflags','+faststart',final],check=True)
+        asr_seconds=transcript.result() if parallel else (transcribe(asr) if asr else 0)
+    q['metrics'].update(prep_s=round((boot['prep_s'] if boot else 0)+(prep-t),2),separation_s=round(audio-prep,2),
+                        model_wait_s=round(start-audio,2),weights=cache_result,asr_parallel=parallel,
+                        asr_s=asr_seconds,total_s=round(time.monotonic()-t,2))
+    quality.write_text(json.dumps(q,ensure_ascii=False),encoding='utf8')
+    print('DyClean timings (overlapping):',q['metrics'],flush=True)
+    return q
+
 def execute(dc,direct,src,area,mode,asr,cache):
     import torch
     if not torch.cuda.is_available():raise RuntimeError('CUDA GPU required')

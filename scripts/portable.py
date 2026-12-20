@@ -116,7 +116,7 @@ def main():
         for n in ('ffmpeg-binaries','numpy','opencv-python-headless'):
             print(n,'ready' if (RUNTIME/(n+'-'+DEPS[n]['sha'][:12])).is_dir() else '首次使用时准备')
         return
-    if action in ('setup','selftest','import','frames','clean','render','refine','transcribe','ffmpeg','ffprobe'):
+    if action in ('setup','selftest','import','frames','clean','render','refine','transcribe','batch-new','batch-clean','batch-render','ffmpeg','ffprobe'):
         binpath=media()
     if action in ('ffmpeg','ffprobe'):
         sys.exit(sp.call([binpath/(action+'.exe'),*sys.argv[2:]]))

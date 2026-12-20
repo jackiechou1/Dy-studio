@@ -91,6 +91,126 @@ with open('/content/checks.json','w') as f:json.dump(hashes,f)
         if i<len(cells):
             c['source']=fast_build.with_progress(''.join(c['source']),i).splitlines(True)
     write(job/'job.ipynb',dict(nbformat=4,nbformat_minor=5,metadata={},cells=cells))
+def reassembly_cell(remote_name,file_size,source_sha256):
+    return cell("""import hashlib, json
+from pathlib import Path
+base=Path('/content')
+groups=json.loads((base/'pieces.json').read_text())
+target=base/REMOTENAME
+with target.open('wb') as out:
+    for i in range(PARTCOUNT):
+        for n in groups[i]:
+            out.write((base/n).read_bytes())
+with target.open('rb') as inp:
+    if hashlib.file_digest(inp,'sha256').hexdigest()!='INPUTHASH':raise ValueError('input hash')
+""".replace('REMOTENAME',repr(remote_name)).replace('PARTCOUNT',str((file_size+4194303)//4194304)).replace('INPUTHASH',source_sha256))
+
+def upload_chunked(cli,job,local_name,staged):
+    pieces=[]
+    def send(n,block):
+        tmp=job/n
+        staged.append(tmp)
+        tmp.write_bytes(block)
+        for attempt in range(4 if len(block)<=262144 else 1):
+            try:
+                cli('upload',n,'/content/'+n,timeout=150)
+                return [n]
+            except sp.SubprocessError:
+                if len(block)>262144:
+                    mid=len(block)//2
+                    return send(n+'.0',block[:mid])+send(n+'.1',block[mid:])
+                if attempt==3:raise
+                time.sleep(2**attempt)
+    with (job/local_name).open('rb') as inp:
+        while block:=inp.read(4194304):
+            pieces.append(send('in%04d.bin'%len(pieces),block))
+            print('Uploaded group',len(pieces),flush=True)
+    write(job/'pieces.json',pieces)
+    for attempt in range(3):
+        try:
+            cli('upload','pieces.json','/content/pieces.json',timeout=120)
+            break
+        except sp.SubprocessError:
+            if attempt==2:raise
+            time.sleep(2)
+
+def fetch_file(cli,job,name,expected=None,optional=False,outputs=(),missing=None,remote_name=None):
+    target=job/name
+    rname=remote_name or name
+    for attempt in range(1,4):
+        try:
+            cli('download','/content/'+rname,name,timeout=420 if name.endswith(('.mp4','.zip')) else 180)
+            if expected is None:
+                manifest=read(target)
+                check(all(re.fullmatch('[a-f0-9]{64}',manifest.get(n,'')) for n in outputs),'invalid manifest')
+                return manifest
+            check(sha(target)==expected,'SHA256 failed: '+name)
+            return True
+        except (OSError,ValueError,sp.SubprocessError) as exc:
+            print('download',name,attempt,type(exc).__name__,flush=True)
+            if target.is_file():target.replace(job/(name+'.partial'))
+            if attempt==3:
+                if not optional:raise
+                if missing is not None:missing.append(name)
+                return False
+            time.sleep(attempt)
+
+def fetch_bundle(cli,job,outputs,manifest_name='checks.json'):
+    missing=[]
+    manifest=fetch_file(cli,job,manifest_name,expected=None,outputs=outputs,missing=missing)
+    for name in outputs:
+        if name=='dyresult.mp4' and 'video_parts' in manifest:
+            parts=manifest['video_parts']
+            check(0<len(parts)<1000 and all(re.fullmatch('[a-f0-9]{64}',x) for x in parts),'parts')
+            with (job/name).open('xb') as out:
+                for i,h in enumerate(parts):
+                    n='part%04d.bin'%i
+                    fetch_file(cli,job,n,h,missing=missing)
+                    with (job/n).open('rb') as stream:shutil.copyfileobj(stream,out)
+                    (job/n).unlink()
+                    print('Verified part',i+1,len(parts),flush=True)
+            check(sha(job/name)==manifest[name],'assembled sha')
+            continue
+        optional=name in ('background.wav','english.wav','asr_error.txt') or (name=='transcript.json' and 'dyresult.mp4' in outputs)
+        fetch_file(cli,job,name,manifest[name],optional=optional,missing=missing)
+    return missing
+
+def release_session(prefix,cli,sid,folder,times):
+    released=False;stop_attempts=0;release_meta=dict(session=sid)
+    stop_err=None
+    try:
+        for attempt in range(1,4):
+            stop_attempts=attempt
+            try:
+                cli('stop',timeout=120)
+                released=True
+                break
+            except Exception as exc:
+                stop_err=exc
+                if attempt<3:time.sleep(attempt*2)
+        if not released:
+            try:
+                chk=sp.run([*prefix,'sessions'],capture_output=True,text=True,encoding='utf-8',errors='replace',cwd=folder,stdin=sp.DEVNULL,timeout=90)
+                out=(chk.stdout or '')+('\n'+chk.stderr if chk.stderr else '')
+                out=out.strip()
+                release_meta['server_check']=out[:500]
+                if chk.returncode==0 and (
+                    'no active sessions found' in out.lower()
+                    or (not re.search(r'\b'+re.escape(sid)+r'\b',out) and re.search(r'\bdy[0-9a-f]{12}\b',out))
+                ):
+                    released=True
+                    release_meta['verified_via']='sessions'
+            except Exception as chk_exc:
+                release_meta['server_check_error']=type(chk_exc).__name__
+    finally:
+        release_meta.update(released=released,stop_attempts=stop_attempts)
+        write(folder/'release.json',release_meta)
+    if not released:
+        print(f'请检查 Colab 会话 {sid}：先运行 dy.cmd sessions，若仍存活再运行 dy.cmd stop {sid}',flush=True)
+        # Do not discard verified files when the stop endpoint is unavailable.
+        if 'download_s' not in times and stop_err is not None:raise stop_err
+    return released
+
 def cloud(job,uploads,outputs,minutes):
     from portable import cloud_prefix
     prefix=cloud_prefix()
@@ -100,25 +220,6 @@ def cloud(job,uploads,outputs,minutes):
     staged=[]
     times={}
     missing=[]
-    def fetch(name,expected=None,optional=False):
-        target=job/name
-        for attempt in range(1,4):
-            try:
-                cli('download','/content/'+name,name,timeout=420 if name.endswith(('.mp4','.zip')) else 180)
-                if expected is None:
-                    manifest=read(target)
-                    check(all(re.fullmatch('[a-f0-9]{64}',manifest.get(n,'')) for n in outputs),'invalid manifest')
-                    return manifest
-                check(sha(target)==expected,'SHA256 failed: '+name)
-                return
-            except (OSError,ValueError,sp.SubprocessError) as exc:
-                print('download',name,attempt,type(exc).__name__,flush=True)
-                if target.is_file():target.replace(job/(name+'.partial'))
-                if attempt==3:
-                    if not optional:raise
-                    missing.append(name)
-                    return
-                time.sleep(attempt)
     try:
         for path,remote in uploads:
             tmp=job/Path(remote).name
@@ -133,95 +234,22 @@ def cloud(job,uploads,outputs,minutes):
                 if not is_chunked_video(remote):
                     cli('upload',Path(remote).name,remote,timeout=600)
                     continue
-                local_name=Path(remote).name
-                pieces=[]
-                def send(n,block):
-                    tmp=job/n
-                    staged.append(tmp)
-                    tmp.write_bytes(block)
-                    for attempt in range(4 if len(block)<=262144 else 1):
-                        try:
-                            cli('upload',n,'/content/'+n,timeout=150)
-                            return [n]
-                        except sp.SubprocessError:
-                            if len(block)>262144:
-                                mid=len(block)//2
-                                return send(n+'.0',block[:mid])+send(n+'.1',block[mid:])
-                            if attempt==3:raise
-                            time.sleep(2**attempt)
-                with (job/local_name).open('rb') as inp:
-                    while block:=inp.read(4194304):
-                        pieces.append(send('in%04d.bin'%len(pieces),block))
-                        print('Uploaded group',len(pieces),flush=True)
-                write(job/'pieces.json',pieces)
-                for attempt in range(3):
-                    try:
-                        cli('upload','pieces.json','/content/pieces.json',timeout=120)
-                        break
-                    except sp.SubprocessError:
-                        if attempt==2:raise
-                        time.sleep(2)
+                upload_chunked(cli,job,Path(remote).name,staged)
             times['allocate_upload_s']=round(time.monotonic()-t,2)
             t=time.monotonic()
             cli('exec','--timeout','0','-f','job.ipynb',timeout=minutes*60)
             times['exec_s']=round(time.monotonic()-t,2)
             t=time.monotonic()
-            manifest=fetch('checks.json')
-            for name in outputs:
-                if name=='dyresult.mp4' and 'video_parts' in manifest:
-                    parts=manifest['video_parts']
-                    check(0<len(parts)<1000 and all(re.fullmatch('[a-f0-9]{64}',x) for x in parts),'parts')
-                    with (job/name).open('xb') as out:
-                        for i,h in enumerate(parts):
-                            n='part%04d.bin'%i
-                            fetch(n,h)
-                            with (job/n).open('rb') as stream:shutil.copyfileobj(stream,out)
-                            (job/n).unlink()
-                            print('Verified part',i+1,len(parts),flush=True)
-                    check(sha(job/name)==manifest[name],'assembled sha')
-                    continue
-                fetch(name,manifest[name],name in ('background.wav','english.wav','asr_error.txt') or (name=='transcript.json' and 'dyresult.mp4' in outputs))
+            missing=fetch_bundle(cli,job,outputs)
             times['download_s']=round(time.monotonic()-t,2)
         finally:
-            released=False;stop_attempts=0;release_meta=dict(session=sid)
-            stop_err=None
-            try:
-                for attempt in range(1,4):
-                    stop_attempts=attempt
-                    try:
-                        cli('stop',timeout=120)
-                        released=True
-                        break
-                    except Exception as exc:
-                        stop_err=exc
-                        if attempt<3:time.sleep(attempt*2)
-                if not released:
-                    try:
-                        chk=sp.run([*prefix,'sessions'],capture_output=True,text=True,encoding='utf-8',errors='replace',cwd=job,stdin=sp.DEVNULL,timeout=90)
-                        out=(chk.stdout or '')+('\n'+chk.stderr if chk.stderr else '')
-                        out=out.strip()
-                        release_meta['server_check']=out[:500]
-                        if chk.returncode==0 and (
-                            'no active sessions found' in out.lower()
-                            or (not re.search(r'\b'+re.escape(sid)+r'\b',out) and re.search(r'\bdy[0-9a-f]{12}\b',out))
-                        ):
-                            released=True
-                            release_meta['verified_via']='sessions'
-                    except Exception as chk_exc:
-                        release_meta['server_check_error']=type(chk_exc).__name__
-            finally:
-                release_meta.update(released=released,stop_attempts=stop_attempts)
-                write(job/'release.json',release_meta)
-            if not released:
-                print(f'请检查 Colab 会话 {sid}：先运行 dy.cmd sessions，若仍存活再运行 dy.cmd stop {sid}',flush=True)
-                # Do not discard verified files when the stop endpoint is unavailable.
-                if 'download_s' not in times and stop_err is not None:raise stop_err
+            release_session(prefix,cli,sid,job,times)
     finally:
         for path in staged:path.unlink(missing_ok=True)
         write(job/'transfer.json',dict(times=times,missing=missing))
     return missing
-def unpack(job,count):
-    with zipfile.ZipFile(job/'indextts_dub_bundle.zip') as z:
+def unpack(job,count,zip_name='indextts_dub_bundle.zip'):
+    with zipfile.ZipFile(job/zip_name) as z:
         for n in ['dub_cn_full.wav','dub_cn_subtitles.srt']+[f'segments/seg_{i:02d}.wav' for i in range(1,count+1)]:
             check(0<z.getinfo(n).file_size<1024**3,'Invalid bundle')
             z.extract(n,job)
@@ -351,12 +379,15 @@ def publish(d,p,stage,job,render_inputs=None):
 
 def main(retried=False):
     a=argparse.ArgumentParser()
-    a.add_argument('stage',choices=['list','import','status','clean','refine','activate','transcribe','script','preview','dub','render','frames'])
+    a.add_argument('stage',choices=['list','import','status','clean','refine','activate','transcribe','script','preview','dub','render','frames','batch-new','batch-list','batch-status','batch-clean','batch-dub','batch-render'])
     a.add_argument('--clean-mode',choices=['fast','smart','quality','legacy'],default=None)
     a.add_argument('--activate',action='store_true',help='use the local refine result for future renders')
     a.add_argument('--accept-review',action='store_true',help='only after reviewing this exact clean result')
     a.add_argument('id',nargs='?',default=None)
-    a.add_argument('--file',type=Path)
+    a.add_argument('--file',type=Path,action='append',default=None)
+    a.add_argument('--dir',type=Path,default=None)
+    a.add_argument('--name',type=str,default=None)
+    a.add_argument('--session-minutes',type=int,default=60)
     a.add_argument('--voice',type=Path)
     a.add_argument('--rate',type=float)
     a.add_argument('--y',type=float)
@@ -380,6 +411,12 @@ def main(retried=False):
         args.approve_upload_t4=True
         args.minutes=min(60,args.minutes)
     studio.init()
+    if args.stage.startswith('batch-'):
+        import batch
+        return batch.dispatch(args,auto)
+    if args.file is not None:
+        check(len(args.file)==1,'请只传一个 --file')
+        args.file=args.file[0]
     if args.stage=='list':
         for i in studio.listing():print(i,read(studio.W/i/'project.json')['name'])
         return
@@ -549,19 +586,7 @@ except Exception as e:
     else:
         extra.update(cache_mode='none')
     if action=='clean' and is_chunked_video(uploads[0][1]):
-        remote_name=Path(uploads[0][1]).name
-        cells.insert(0,cell("""import hashlib, json
-from pathlib import Path
-base=Path('/content')
-groups=json.loads((base/'pieces.json').read_text())
-target=base/REMOTENAME
-with target.open('wb') as out:
-    for i in range(PARTCOUNT):
-        for n in groups[i]:
-            out.write((base/n).read_bytes())
-with target.open('rb') as inp:
-    if hashlib.file_digest(inp,'sha256').hexdigest()!='INPUTHASH':raise ValueError('input hash')
-""".replace('REMOTENAME',repr(remote_name)).replace('PARTCOUNT',str((uploads[0][0].stat().st_size+4194303)//4194304)).replace('INPUTHASH',extra['source_sha256'])))
+        cells.insert(0,reassembly_cell(Path(uploads[0][1]).name,uploads[0][0].stat().st_size,extra['source_sha256']))
     prepare(job,cells,outputs)
     write(job/'plan.json',dict(stage=action,upload=[str(f) for f,_ in uploads],outputs=outputs,**extra))
     if not args.approve_upload_t4:

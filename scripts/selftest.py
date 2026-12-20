@@ -217,5 +217,109 @@ def main():
             assert 'Style: Douyin,SimHei,54,' in tass_on.read_text('utf-8-sig')
             assert r'{\c&H0000D7FF&}' in tass_on.read_text('utf-8-sig')
             assert r'{\c&H0000D7FF&}' not in tass_off.read_text('utf-8-sig')
-            print('offline cloud assembly, flash repair, protection, review gate, final mux and compact export OK')
+            # Batch pipeline tests: duration slicing, notebook compilation, single-session clean/dub/render & resume.
+            import batch, zipfile
+            c_short=batch.plan_clean_sessions([{'id':f's{i}','duration':60} for i in range(5)],budget_min=60)
+            assert len(c_short)==1 and len(c_short[0]['items'])==5, c_short
+            c_mid=batch.plan_clean_sessions([{'id':f'm{i}','duration':120} for i in range(5)],budget_min=60)
+            assert len(c_mid)==2 and [len(c['items']) for c in c_mid]==[3,2], c_mid
+            c_long=batch.plan_clean_sessions([{'id':f'l{i}','duration':190} for i in range(4)],budget_min=120)
+            assert len(c_long)==2 and all(len(c['items'])==2 and c['has_long'] for c in c_long), c_long
+            c_huge=batch.plan_clean_sessions([{'id':'h0','duration':400},{'id':'n1','duration':60},{'id':'n2','duration':60}],budget_min=120)
+            assert [len(c['items']) for c in c_huge]==[1,2], c_huge
+            # Verify generated batch notebooks compile cleanly (including IndexTTS setup & multi-dub runner).
+            boot_c=batch.build_clean_bootstrap_cell(dy,'small.en',False)
+            compile(''.join(boot_c['source']),'boot','exec')
+            item_cs=batch.build_clean_item_cells(dy,'dyinput.mp4',1024,'0'*64,[],'smart','small.en',['quality.json','dyresult.mp4'])
+            for cc in item_cs:compile(''.join(cc['source']),'item','exec')
+            compile(''.join(batch.build_clean_cleanup_cell(dy)['source']),'cleanup','exec')
+            dub_setup_c=batch.build_dub_setup_cell(dy)
+            assert 'USE_DRIVE_CACHE = False' in ''.join(dub_setup_c['source'])
+            compile(''.join(dub_setup_c['source']),'dub_setup','exec')
+            compile(''.join(batch.build_dub_exec_cell(dy)['source']),'dub_exec','exec')
+            compile(batch.build_multi_dub_runner(),'multi_dub','exec')
+            # End-to-end mocked batch run: 2 videos sharing 1 voice in 1 clean session + 1 dub session.
+            bsrc=root/'bsrc';bsrc.mkdir()
+            shutil.copyfile(root/'orig.mp4',bsrc/'v1.mp4')
+            shutil.copyfile(root/'orig.mp4',bsrc/'v2.mp4')
+            bvoice=root/'shared_voice.wav'
+            sp.run(['ffmpeg','-v','error','-i',str(raw),'-vn',str(bvoice)],check=True)
+            cmd('batch-new','--dir',str(bsrc),'--voice',str(bvoice),'--name','自测批次')
+            bjson_path=next((root/'batches').glob('batch_*/batch.json'))
+            bid=bjson_path.parent.name
+            clean_ops=[]
+            def sim_batch_clean(prefix,op,*args,**kw):
+                clean_ops.append((op,list(args)))
+                if op=='download':
+                    loc=Path(kw['cwd'])/args[-1]
+                    if args[-1]=='checks.json':
+                        studio.write(loc,{'quality.json':studio.sha(root/'metrics.json'),'dyresult.mp4':studio.sha(raw)})
+                    elif args[-1]=='quality.json':
+                        qclean=dict(results,status='AUTO_CHECKED',review_frames=[])
+                        studio.write(loc,qclean)
+                        # Align checks.json hash written earlier via real file sha
+                    else:
+                        shutil.copyfile(raw,loc)
+            # Use a tiny dedicated quality json so checks.json matches SHA-256 exactly.
+            bq_file=root/'bq.json'
+            studio.write(bq_file,dict(results,status='AUTO_CHECKED',review_frames=[]))
+            real_dy_run=dy.run
+            def sim_batch_clean2(prefix,op,*args,**kw):
+                if prefix!='mock':
+                    return real_dy_run(prefix,op,*args,**kw)
+                clean_ops.append((op,list(args)))
+                if op=='download':
+                    loc=Path(kw['cwd'])/args[-1]
+                    if args[-1]=='checks.json':
+                        studio.write(loc,{'quality.json':studio.sha(bq_file),'dyresult.mp4':studio.sha(raw)})
+                    elif args[-1]=='quality.json':
+                        shutil.copyfile(bq_file,loc)
+                    else:
+                        shutil.copyfile(raw,loc)
+            with patch('portable.cloud_prefix',return_value=['mock']),patch.object(dy,'run',sim_batch_clean2):
+                cmd('batch-clean',bid,'--approve-upload-t4')
+                first_bdata=studio.read(bjson_path)
+                assert all(x['clean_status']=='AUTO_CHECKED' for x in first_bdata['items']), first_bdata
+                # Re-running must skip both already-cleaned items and never call 'new' again.
+                prev_new=sum(1 for op,_ in clean_ops if op=='new')
+                assert prev_new==1, clean_ops
+                cmd('batch-clean',bid,'--approve-upload-t4')
+                assert sum(1 for op,_ in clean_ops if op=='new')==1
+            bdata=studio.read(bjson_path)
+            assert all(x['clean_status']=='AUTO_CHECKED' for x in bdata['items'])
+            # Prepare valid scripts for both projects, then run single-session batch-dub.
+            for x in bdata['items']:
+                sp_file=root/'tmp_seg.json'
+                studio.write(sp_file,[dict(start=0,end=1.8,text='批量配音测试')])
+                cmd('script',x['id'],'--file',str(sp_file))
+            # Build a valid mock bundle zip matching dy.unpack expectations.
+            bzip=root/'mock_bundle.zip'
+            with zipfile.ZipFile(bzip,'w') as zf:
+                zf.write(dub/'dub_cn_full.wav',arcname='dub_cn_full.wav')
+                zf.write(dub/'dub_cn_subtitles.srt',arcname='dub_cn_subtitles.srt')
+                zf.write(dub/'dub_cn_full.wav',arcname='segments/seg_01.wav')
+            dub_ops=[]
+            def sim_batch_dub(prefix,op,*args,**kw):
+                if prefix!='mock':
+                    return real_dy_run(prefix,op,*args,**kw)
+                dub_ops.append((op,list(args)))
+                if op=='download':
+                    loc=Path(kw['cwd'])/args[-1]
+                    if args[-1]=='dub_batch_result.json':
+                        studio.write(loc,{'load_s':10.0,'items':{x['id']:{'ok':True,'zip_name':f"dub_{x['id']}.zip",'sha256':studio.sha(bzip),'count':1,'full_dur':1.8,'elapsed_s':5.0} for x in bdata['items']}})
+                    elif args[-1].endswith('.zip'):
+                        shutil.copyfile(bzip,loc)
+            with patch('portable.cloud_prefix',return_value=['mock']),patch.object(dy,'run',sim_batch_dub):
+                cmd('batch-dub',bid,'--approve-upload-t4')
+            assert sum(1 for op,_ in dub_ops if op=='new')==1
+            # Shared voice file must be uploaded only once!
+            voice_uploads=[a for op,a in dub_ops if op=='upload' and any('ref_' in s for s in a)]
+            assert len(voice_uploads)==1, voice_uploads
+            # Run local batch-render (0 GPU).
+            cmd('batch-render',bid)
+            bdata=studio.read(bjson_path)
+            assert all(x['render_status']=='done' for x in bdata['items']), bdata
+            cmd('batch-list')
+            cmd('batch-status',bid)
+            print('offline cloud assembly, flash repair, protection, review gate, final mux, batch pipeline and compact export OK')
 if __name__=='__main__':main()

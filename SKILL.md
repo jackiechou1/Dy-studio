@@ -28,3 +28,10 @@ description: 把英文视频制作成中文解说短片，支持 DyClean 去硬�
 
 ## 默认项目交付
 每个项目在 Desktop/tests/DyStudio_片名 下独立交付。底片、解说稿、配音、成片、字幕、素材和质检报告分阶段自动补齐，按 CLI 项目交付路径回复。优先使用简短中文片名，可在首次交付前为项目指定未占用的专属目录，在项目 desktop-export.json 记录 name 和空 files 字典。媒体硬链接共享内容，编辑时另存。自动申请不代表接受质检警告或自动选音色。关闭本机自动申请：将 Data/colab-auto.json 的 enabled 改为 false。
+
+## 批量处理（3~5 条视频，两阶段 T4 会话复用）
+1. `.\dy.cmd batch-new --dir "<素材目录>"`（或重复 `--file`，可选 `--voice`、`--rate 0.92`、`--session-minutes 60`）：批量导入并离线预检 CFR/SDR/偶宽高/音轨，自动读取可选 `Data/batch-defaults.json` 默认音色；>3 分钟长片自动标记并限制每会话最多 2 条（>6 分钟单条独占），≤3 分钟按预算切分（最多 5 条）。
+2. `.\dy.cmd batch-clean <batch_id> --with-asr`：Phase 1 复用 T4 会话装一次依赖与权重，逐条清洗、回传校验并落盘；完成后**自动停下**等待复核报告与批量改稿，不自动跑配音或跳过 `NEEDS_REVIEW`。
+3. 本地（0 GPU）复核每条 `report.html`，批量 `frames` 与 `script <ID> --file <JSON>`。
+4. `.\dy.cmd batch-dub <batch_id>`：Phase 3 仅加载一次 `IndexTTS-2.5` 模型批量克隆配音并生成对齐 SRT（共享音色只上传一次，不含字幕烧录）。
+5. `.\dy.cmd batch-render <batch_id> --y 0.70 [--accept-review]`：Phase 4 本地混音、烧录中文字幕、校验交付（仍严格执行 `NEEDS_REVIEW` 门禁）。随时可用 `batch-list` / `batch-status <batch_id>` 查看进度。
