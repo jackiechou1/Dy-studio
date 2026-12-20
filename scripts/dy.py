@@ -422,6 +422,7 @@ def main(retried=False):
     a.add_argument('--dir',type=Path,default=None)
     a.add_argument('--name',type=str,default=None)
     a.add_argument('--session-minutes',type=int,default=60)
+    a.add_argument('--only',action='append',default=None)
     a.add_argument('--voice',type=Path)
     a.add_argument('--rate',type=float)
     a.add_argument('--y',type=float)

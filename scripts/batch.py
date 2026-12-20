@@ -635,8 +635,15 @@ def cmd_clean(args, auto):
     asr_model = args.asr_model if args.with_asr else None
     budget = max(15, int(args.session_minutes or data.get("session_minutes", 60)))
 
+    only = set(args.only or [])
+    if only:
+        unknown = only - {x["id"] for x in data["items"]}
+        if unknown:
+            raise ValueError(f"--only 包含不在该批次中的项目 ID: {sorted(unknown)}")
     pending = []
     for it in data["items"]:
+        if only and it["id"] not in only:
+            continue
         if clean_checkpoint_ready(it["id"], mode, asr_model, args.stems):
             _, _, _, st = project_state(it["id"])
             it["clean_status"] = st["clean"]["status"]
@@ -750,7 +757,8 @@ def cmd_clean(args, auto):
                     it["clean_status"] = q["status"]
                     it["clean_report"] = str(job / "report.html")
                     it["delivery"] = str(dest)
-                    it["asr_ok"] = extra.get("asr_ok")
+                    if asr_model:
+                        it["asr_ok"] = extra.get("asr_ok")
                     it.pop("last_error", None)
                     print(f"[{it['id']}] 完成: {q['status']} | 报告: {job / 'report.html'}", flush=True)
                 except Exception as exc:
@@ -791,9 +799,12 @@ def cmd_dub(args, auto):
     rate_override = args.rate
     budget = max(15, int(args.minutes if args.minutes != 60 else data.get("session_minutes", 60)))
 
+    only = set(args.only or [])
     pending = []
     blocked = []
     for it in data["items"]:
+        if only and it["id"] not in only:
+            continue
         d, p, _, st = project_state(it["id"])
         script_path = d / p["script"]
         try:
@@ -966,8 +977,11 @@ def cmd_render(args):
     import dy
 
     _, bfile, data = load_batch(args.id)
+    only = set(args.only or [])
     done_list, blocked, failed = [], [], []
     for it in data["items"]:
+        if only and it["id"] not in only:
+            continue
         try:
             d, p, sfile, st = project_state(it["id"])
             if "dub" not in st or st["dub"].get("script_hash") != studio.sha(dy.inside(d, p["script"])):
